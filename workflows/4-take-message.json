@@ -1,0 +1,182 @@
+{
+  "name": "AI Receptionist · tool: take_message",
+  "nodes": [
+    {
+      "id": "3b26e3fb-f5e9-ca2c-f115-2a59b789f861",
+      "name": "Vapi webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vapi/take-message",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "0d28a5bf-8fbb-b8ba-10a9-2299103185e4"
+    },
+    {
+      "id": "cad37520-bbe9-c0ca-8701-4236802bd8f9",
+      "name": "Parse tool call",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared clinic settings + IST time helpers. Inlined at the top of every Code node by the builder,\n// so each node is self-contained in n8n and the same code is unit-tested here.\nconst CLINIC = {\n  name: 'Smile Care Dental Clinic, Kozhikode',\n  tzOffsetMin: 330, // India Standard Time, UTC+05:30, no daylight saving\n  // day of week (0 = Sunday) -> [open, close] in minutes after midnight; lunch break below\n  hours: { 1: [540, 1080], 2: [540, 1080], 3: [540, 1080], 4: [540, 1080], 5: [540, 1080], 6: [540, 780] },\n  lunch: [780, 840],\n  slotMin: 30,\n  minNoticeMin: 120,\n  maxDaysAhead: 30,\n  services: { checkup: 30, cleaning: 45, filling: 60, 'root canal': 90, extraction: 45, braces: 30, whitening: 60 },\n};\n\nconst istParts = (ms) => {\n  const d = new Date(ms + CLINIC.tzOffsetMin * 60000);\n  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), dow: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() };\n};\nconst istDate = (ms) => { const p = istParts(ms); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };\n/** 'YYYY-MM-DD' + minutes after IST midnight -> UTC epoch ms */\nconst istToMs = (date, min) => Date.parse(`${date}T00:00:00Z`) + (min - CLINIC.tzOffsetMin) * 60000;\nconst hhmm = (min) => { const h = Math.floor(min / 60), m = min % 60; const ap = h >= 12 ? 'PM' : 'AM'; return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${ap}`; };\nconst isoIST = (ms) => { const p = istParts(ms); return `${istDate(ms)}T${String(Math.floor(p.min / 60)).padStart(2, '0')}:${String(p.min % 60).padStart(2, '0')}:00+05:30`; };\nconst durationFor = (service) => CLINIC.services[String(service || '').toLowerCase().trim()] ?? 30;\nconst normPhone = (p) => { const d = String(p || '').replace(/\\D/g, ''); return d.length === 10 ? '91' + d : d; };\n/** Busy intervals [startMs, endMs] from Google Calendar items ({start:{dateTime}, end:{dateTime}}). */\nconst busyFrom = (events) => events.filter((e) => e && e.start && (e.start.dateTime || e.start.date)).map((e) => [\n  Date.parse(e.start.dateTime || `${e.start.date}T00:00:00+05:30`),\n  Date.parse(e.end?.dateTime || `${e.end?.date || e.start.date}T23:59:59+05:30`),\n]);\n/** Free start times (minutes after IST midnight) on a date for an appointment of `dur` minutes. */\nfunction freeSlots(date, dur, busy, nowMs) {\n  const dow = new Date(`${date}T00:00:00Z`).getUTCDay();\n  const open = CLINIC.hours[dow];\n  if (!open) return [];\n  const out = [];\n  for (let t = open[0]; t + dur <= open[1]; t += CLINIC.slotMin) {\n    const s = istToMs(date, t), e = s + dur * 60000;\n    if (s < nowMs + CLINIC.minNoticeMin * 60000) continue;\n    if (t < CLINIC.lunch[1] && t + dur > CLINIC.lunch[0]) continue;\n    if (busy.some(([bs, be]) => s < be && e > bs)) continue;\n    out.push(t);\n  }\n  return out;\n}\n\n// Code node \"Parse tool call\": Vapi server-tool webhook -> one item per tool call.\n// Vapi sends {message: {type: 'tool-calls', toolCallList: [{id, function: {name, arguments}}], call: {customer: {number}}}}.\nreturn $input.all().flatMap((item) => {\n  const body = item.json.body ?? item.json;\n  const msg = body.message ?? body;\n  const calls = msg.toolCallList ?? msg.toolCalls ?? [];\n  const caller = msg.call?.customer?.number ?? msg.customer?.number ?? '';\n  return calls.map((c) => {\n    let args = c.function?.arguments ?? c.arguments ?? {};\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }\n    return { json: { toolCallId: c.id, name: c.function?.name ?? c.name, args, caller } };\n  });\n});\n"
+      }
+    },
+    {
+      "id": "322d21a6-3de4-e116-b624-184b47a184e3",
+      "name": "Log message",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "https://docs.google.com/spreadsheets/d/REPLACE_WITH_YOUR_SHEET_ID/edit",
+          "mode": "url"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Messages",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "time": "={{ $now.toISO() }}",
+            "name": "={{ $('Parse tool call').first().json.args.name }}",
+            "phone": "={{ $('Parse tool call').first().json.args.phone || $('Parse tool call').first().json.caller }}",
+            "message": "={{ $('Parse tool call').first().json.args.message }}",
+            "status": "new"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "time",
+              "displayName": "time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "message",
+              "displayName": "message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "d9cf0227-9166-8df8-4533-7b5fb750d256",
+      "name": "Reply to Vapi",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ results: [{ toolCallId: $('Parse tool call').first().json.toolCallId, result: 'Message saved. The clinic will call back during opening hours.' }] }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Vapi webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse tool call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse tool call": {
+      "main": [
+        [
+          {
+            "node": "Log message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log message": {
+      "main": [
+        [
+          {
+            "node": "Reply to Vapi",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

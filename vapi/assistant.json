@@ -1,0 +1,61 @@
+{
+  "name": "Smile Care Receptionist",
+  "firstMessage": "Hello, Smile Care Dental Clinic, this is Anu. How can I help you today?",
+  "model": {
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "temperature": 0.3,
+    "messages": [{ "role": "system", "content": "<contents of vapi/system-prompt.md>" }],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "check_availability",
+          "description": "Free appointment times on a date.",
+          "parameters": { "type": "object", "properties": {
+            "date": { "type": "string", "description": "YYYY-MM-DD" },
+            "service": { "type": "string", "description": "checkup, cleaning, filling, root canal, extraction, braces, whitening" } },
+            "required": ["date"] }
+        },
+        "server": { "url": "https://YOUR-N8N/webhook/vapi/check-availability" }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "book_appointment",
+          "description": "Book a confirmed time for the caller.",
+          "parameters": { "type": "object", "properties": {
+            "name": { "type": "string" }, "phone": { "type": "string", "description": "10-digit mobile" },
+            "date": { "type": "string", "description": "YYYY-MM-DD" }, "time": { "type": "string", "description": "HH:MM, 24-hour" },
+            "service": { "type": "string" }, "notes": { "type": "string" } },
+            "required": ["name", "phone", "date", "time"] }
+        },
+        "server": { "url": "https://YOUR-N8N/webhook/vapi/book-appointment" }
+      },
+      {
+        "type": "function",
+        "function": { "name": "cancel_appointment", "description": "Cancel the caller's next booking.",
+          "parameters": { "type": "object", "properties": { "phone": { "type": "string" } } } },
+        "server": { "url": "https://YOUR-N8N/webhook/vapi/change-appointment" }
+      },
+      {
+        "type": "function",
+        "function": { "name": "reschedule_appointment", "description": "Find the caller's next booking before moving it.",
+          "parameters": { "type": "object", "properties": { "phone": { "type": "string" } } } },
+        "server": { "url": "https://YOUR-N8N/webhook/vapi/change-appointment" }
+      },
+      {
+        "type": "function",
+        "function": { "name": "take_message", "description": "Save a message for the clinic to call back.",
+          "parameters": { "type": "object", "properties": { "name": { "type": "string" }, "phone": { "type": "string" }, "message": { "type": "string" } }, "required": ["message"] } },
+        "server": { "url": "https://YOUR-N8N/webhook/vapi/take-message" }
+      }
+    ]
+  },
+  "voice": { "provider": "vapi", "voiceId": "Kylie" },
+  "transcriber": { "provider": "deepgram", "model": "nova-2", "language": "en-IN" },
+  "server": { "url": "https://YOUR-N8N/webhook/vapi/events" },
+  "serverMessages": ["end-of-call-report"],
+  "endCallFunctionEnabled": true,
+  "maxDurationSeconds": 600
+}

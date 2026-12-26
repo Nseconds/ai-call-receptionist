@@ -1,0 +1,176 @@
+{
+  "name": "AI Receptionist · nightly call report",
+  "nodes": [
+    {
+      "id": "a043ed90-85ce-fd4e-d087-6da97c41565d",
+      "name": "Every night 21:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 21 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "06294b2f-6760-1608-b3a9-8c696df314c7",
+      "name": "Read calls",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "https://docs.google.com/spreadsheets/d/REPLACE_WITH_YOUR_SHEET_ID/edit",
+          "mode": "url"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Calls",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets account"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "c1a2cf20-83a6-ebc3-446e-8c16d947495c",
+      "name": "Score calls (Gemini)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ systemInstruction: { parts: [{ text: \"You review phone calls handled by an AI receptionist for a dental clinic (open Mon-Fri 9:00-18:00, Sat 9:00-13:00, lunch 13:00-14:00). For each call give integer scores 1-5: correct (was the booking or answer right), polite, on_topic, and a one-line note. Return a JSON array of {call_id, correct, polite, on_topic, note}.\" }] }, contents: [{ role: 'user', parts: [{ text: JSON.stringify($('Read calls').all().map(i => i.json).filter(r => String(r.date).slice(0, 10) === $now.setZone('Asia/Kolkata').toISODate()).map(r => ({ call_id: r.call_id, booked: r.booked, transcript: String(r.transcript).slice(0, 6000) }))) }] }], generationConfig: { temperature: 0, responseMimeType: 'application/json' } }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "Gemini API key (x-goog-api-key)"
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "e68dfc4d-5844-213e-d21e-082c61b0ae38",
+      "name": "Build report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared clinic settings + IST time helpers. Inlined at the top of every Code node by the builder,\n// so each node is self-contained in n8n and the same code is unit-tested here.\nconst CLINIC = {\n  name: 'Smile Care Dental Clinic, Kozhikode',\n  tzOffsetMin: 330, // India Standard Time, UTC+05:30, no daylight saving\n  // day of week (0 = Sunday) -> [open, close] in minutes after midnight; lunch break below\n  hours: { 1: [540, 1080], 2: [540, 1080], 3: [540, 1080], 4: [540, 1080], 5: [540, 1080], 6: [540, 780] },\n  lunch: [780, 840],\n  slotMin: 30,\n  minNoticeMin: 120,\n  maxDaysAhead: 30,\n  services: { checkup: 30, cleaning: 45, filling: 60, 'root canal': 90, extraction: 45, braces: 30, whitening: 60 },\n};\n\nconst istParts = (ms) => {\n  const d = new Date(ms + CLINIC.tzOffsetMin * 60000);\n  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), dow: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() };\n};\nconst istDate = (ms) => { const p = istParts(ms); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };\n/** 'YYYY-MM-DD' + minutes after IST midnight -> UTC epoch ms */\nconst istToMs = (date, min) => Date.parse(`${date}T00:00:00Z`) + (min - CLINIC.tzOffsetMin) * 60000;\nconst hhmm = (min) => { const h = Math.floor(min / 60), m = min % 60; const ap = h >= 12 ? 'PM' : 'AM'; return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${ap}`; };\nconst isoIST = (ms) => { const p = istParts(ms); return `${istDate(ms)}T${String(Math.floor(p.min / 60)).padStart(2, '0')}:${String(p.min % 60).padStart(2, '0')}:00+05:30`; };\nconst durationFor = (service) => CLINIC.services[String(service || '').toLowerCase().trim()] ?? 30;\nconst normPhone = (p) => { const d = String(p || '').replace(/\\D/g, ''); return d.length === 10 ? '91' + d : d; };\n/** Busy intervals [startMs, endMs] from Google Calendar items ({start:{dateTime}, end:{dateTime}}). */\nconst busyFrom = (events) => events.filter((e) => e && e.start && (e.start.dateTime || e.start.date)).map((e) => [\n  Date.parse(e.start.dateTime || `${e.start.date}T00:00:00+05:30`),\n  Date.parse(e.end?.dateTime || `${e.end?.date || e.start.date}T23:59:59+05:30`),\n]);\n/** Free start times (minutes after IST midnight) on a date for an appointment of `dur` minutes. */\nfunction freeSlots(date, dur, busy, nowMs) {\n  const dow = new Date(`${date}T00:00:00Z`).getUTCDay();\n  const open = CLINIC.hours[dow];\n  if (!open) return [];\n  const out = [];\n  for (let t = open[0]; t + dur <= open[1]; t += CLINIC.slotMin) {\n    const s = istToMs(date, t), e = s + dur * 60000;\n    if (s < nowMs + CLINIC.minNoticeMin * 60000) continue;\n    if (t < CLINIC.lunch[1] && t + dur > CLINIC.lunch[0]) continue;\n    if (busy.some(([bs, be]) => s < be && e > bs)) continue;\n    out.push(t);\n  }\n  return out;\n}\n\n// Code node \"Build report\": today's calls + Gemini scores -> one Telegram message for the clinic.\nconst today = istDate(Date.now());\nconst calls = $('Read calls').all().map((i) => i.json).filter((r) => String(r.date).slice(0, 10) === today);\nlet scores = [];\ntry {\n  const text = $input.first().json.candidates?.[0]?.content?.parts?.[0]?.text ?? '[]';\n  scores = JSON.parse(text);\n} catch { scores = []; }\nconst avg = (k) => (scores.length ? (scores.reduce((s, x) => s + (Number(x[k]) || 0), 0) / scores.length).toFixed(1) : '-');\nconst booked = calls.filter((c) => c.booked === 'yes').length;\nconst minutes = Math.round(calls.reduce((s, c) => s + (Number(c.seconds) || 0), 0) / 60);\nconst issues = scores.filter((s) => (Number(s.correct) || 0) < 4 || (Number(s.polite) || 0) < 4).slice(0, 5);\nconst lines = [\n  `📞 ${CLINIC.name} — calls on ${today}`,\n  `Calls: ${calls.length} · booked: ${booked} · talk time: ${minutes} min`,\n  `AI quality (1-5): booking correct ${avg('correct')}, polite ${avg('polite')}, on topic ${avg('on_topic')}`,\n  ...(issues.length ? ['Check these calls:', ...issues.map((s) => `• ${s.call_id}: ${s.note}`)] : ['No problem calls today.']),\n];\nreturn [{ json: { text: lines.join('\\n'), calls: calls.length, booked } }];\n"
+      }
+    },
+    {
+      "id": "cb99c469-7659-466a-2a6c-f3f7a8c85eb1",
+      "name": "Send to clinic (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "chatId": "REPLACE_WITH_CHAT_ID",
+        "text": "={{ $json.text }}",
+        "additionalFields": {}
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_ME",
+          "name": "Telegram bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every night 21:00": {
+      "main": [
+        [
+          {
+            "node": "Read calls",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read calls": {
+      "main": [
+        [
+          {
+            "node": "Score calls (Gemini)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score calls (Gemini)": {
+      "main": [
+        [
+          {
+            "node": "Build report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build report": {
+      "main": [
+        [
+          {
+            "node": "Send to clinic (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

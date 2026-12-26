@@ -1,0 +1,139 @@
+{
+  "name": "AI Receptionist · reminders for tomorrow",
+  "nodes": [
+    {
+      "id": "1f07a0d6-2f37-0380-2923-361d7b510339",
+      "name": "Every day 18:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 18 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "bef84e2f-77d1-ba62-6e45-602621db454a",
+      "name": "Tomorrow's appointments",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "id"
+        },
+        "returnAll": true,
+        "timeMin": "={{ $now.setZone('Asia/Kolkata').plus({ days: 1 }).startOf('day').toISO() }}",
+        "timeMax": "={{ $now.setZone('Asia/Kolkata').plus({ days: 1 }).endOf('day').toISO() }}",
+        "options": {
+          "recurringEventHandling": "expand",
+          "orderBy": "startTime"
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Calendar account"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "3a27b303-cc54-0967-dc10-089e037ab687",
+      "name": "Build reminders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared clinic settings + IST time helpers. Inlined at the top of every Code node by the builder,\n// so each node is self-contained in n8n and the same code is unit-tested here.\nconst CLINIC = {\n  name: 'Smile Care Dental Clinic, Kozhikode',\n  tzOffsetMin: 330, // India Standard Time, UTC+05:30, no daylight saving\n  // day of week (0 = Sunday) -> [open, close] in minutes after midnight; lunch break below\n  hours: { 1: [540, 1080], 2: [540, 1080], 3: [540, 1080], 4: [540, 1080], 5: [540, 1080], 6: [540, 780] },\n  lunch: [780, 840],\n  slotMin: 30,\n  minNoticeMin: 120,\n  maxDaysAhead: 30,\n  services: { checkup: 30, cleaning: 45, filling: 60, 'root canal': 90, extraction: 45, braces: 30, whitening: 60 },\n};\n\nconst istParts = (ms) => {\n  const d = new Date(ms + CLINIC.tzOffsetMin * 60000);\n  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), dow: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() };\n};\nconst istDate = (ms) => { const p = istParts(ms); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };\n/** 'YYYY-MM-DD' + minutes after IST midnight -> UTC epoch ms */\nconst istToMs = (date, min) => Date.parse(`${date}T00:00:00Z`) + (min - CLINIC.tzOffsetMin) * 60000;\nconst hhmm = (min) => { const h = Math.floor(min / 60), m = min % 60; const ap = h >= 12 ? 'PM' : 'AM'; return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${ap}`; };\nconst isoIST = (ms) => { const p = istParts(ms); return `${istDate(ms)}T${String(Math.floor(p.min / 60)).padStart(2, '0')}:${String(p.min % 60).padStart(2, '0')}:00+05:30`; };\nconst durationFor = (service) => CLINIC.services[String(service || '').toLowerCase().trim()] ?? 30;\nconst normPhone = (p) => { const d = String(p || '').replace(/\\D/g, ''); return d.length === 10 ? '91' + d : d; };\n/** Busy intervals [startMs, endMs] from Google Calendar items ({start:{dateTime}, end:{dateTime}}). */\nconst busyFrom = (events) => events.filter((e) => e && e.start && (e.start.dateTime || e.start.date)).map((e) => [\n  Date.parse(e.start.dateTime || `${e.start.date}T00:00:00+05:30`),\n  Date.parse(e.end?.dateTime || `${e.end?.date || e.start.date}T23:59:59+05:30`),\n]);\n/** Free start times (minutes after IST midnight) on a date for an appointment of `dur` minutes. */\nfunction freeSlots(date, dur, busy, nowMs) {\n  const dow = new Date(`${date}T00:00:00Z`).getUTCDay();\n  const open = CLINIC.hours[dow];\n  if (!open) return [];\n  const out = [];\n  for (let t = open[0]; t + dur <= open[1]; t += CLINIC.slotMin) {\n    const s = istToMs(date, t), e = s + dur * 60000;\n    if (s < nowMs + CLINIC.minNoticeMin * 60000) continue;\n    if (t < CLINIC.lunch[1] && t + dur > CLINIC.lunch[0]) continue;\n    if (busy.some(([bs, be]) => s < be && e > bs)) continue;\n    out.push(t);\n  }\n  return out;\n}\n\n// Code node \"Build reminders\": tomorrow's appointments -> one SMS per patient.\nreturn $input.all().map((i) => i.json).filter((e) => e && e.start?.dateTime).flatMap((e) => {\n  const m = String(e.description || '').match(/Phone:\\s*\\+?(\\d{10,13})/);\n  if (!m) return [];\n  const s = Date.parse(e.start.dateTime);\n  const name = String(e.summary || '').split(':').slice(1).join(':').trim() || 'there';\n  return [{ json: { to: '+' + m[1], body: `Hi ${name}, reminder: your ${String(e.summary).split(':')[0]} at ${CLINIC.name} is tomorrow at ${hhmm(istParts(s).min)}. Reply or call us to reschedule.` } }];\n});\n"
+      }
+    },
+    {
+      "id": "a5f0bc6e-d939-5288-e847-7132da12c4c8",
+      "name": "Send SMS",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "from": "+10000000000",
+        "to": "={{ $json.to }}",
+        "message": "={{ $json.body }}",
+        "options": {}
+      },
+      "credentials": {
+        "twilioApi": {
+          "id": "REPLACE_ME",
+          "name": "Twilio account"
+        }
+      },
+      "disabled": true,
+      "onError": "continueRegularOutput",
+      "notes": "Enable after adding a Twilio number."
+    }
+  ],
+  "connections": {
+    "Every day 18:00": {
+      "main": [
+        [
+          {
+            "node": "Tomorrow's appointments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tomorrow's appointments": {
+      "main": [
+        [
+          {
+            "node": "Build reminders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build reminders": {
+      "main": [
+        [
+          {
+            "node": "Send SMS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

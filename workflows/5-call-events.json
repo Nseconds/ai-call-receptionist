@@ -1,0 +1,186 @@
+{
+  "name": "AI Receptionist · call log (Vapi end-of-call report)",
+  "nodes": [
+    {
+      "id": "e6866923-77a2-8c5f-ebad-7eb1027dcdfc",
+      "name": "Vapi events",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vapi/events",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "4a86cccc-cf3a-ca25-8134-e65705fbd79a"
+    },
+    {
+      "id": "b8a30b57-9560-2197-5bd4-3f542ce091da",
+      "name": "Call report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared clinic settings + IST time helpers. Inlined at the top of every Code node by the builder,\n// so each node is self-contained in n8n and the same code is unit-tested here.\nconst CLINIC = {\n  name: 'Smile Care Dental Clinic, Kozhikode',\n  tzOffsetMin: 330, // India Standard Time, UTC+05:30, no daylight saving\n  // day of week (0 = Sunday) -> [open, close] in minutes after midnight; lunch break below\n  hours: { 1: [540, 1080], 2: [540, 1080], 3: [540, 1080], 4: [540, 1080], 5: [540, 1080], 6: [540, 780] },\n  lunch: [780, 840],\n  slotMin: 30,\n  minNoticeMin: 120,\n  maxDaysAhead: 30,\n  services: { checkup: 30, cleaning: 45, filling: 60, 'root canal': 90, extraction: 45, braces: 30, whitening: 60 },\n};\n\nconst istParts = (ms) => {\n  const d = new Date(ms + CLINIC.tzOffsetMin * 60000);\n  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), dow: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() };\n};\nconst istDate = (ms) => { const p = istParts(ms); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };\n/** 'YYYY-MM-DD' + minutes after IST midnight -> UTC epoch ms */\nconst istToMs = (date, min) => Date.parse(`${date}T00:00:00Z`) + (min - CLINIC.tzOffsetMin) * 60000;\nconst hhmm = (min) => { const h = Math.floor(min / 60), m = min % 60; const ap = h >= 12 ? 'PM' : 'AM'; return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${ap}`; };\nconst isoIST = (ms) => { const p = istParts(ms); return `${istDate(ms)}T${String(Math.floor(p.min / 60)).padStart(2, '0')}:${String(p.min % 60).padStart(2, '0')}:00+05:30`; };\nconst durationFor = (service) => CLINIC.services[String(service || '').toLowerCase().trim()] ?? 30;\nconst normPhone = (p) => { const d = String(p || '').replace(/\\D/g, ''); return d.length === 10 ? '91' + d : d; };\n/** Busy intervals [startMs, endMs] from Google Calendar items ({start:{dateTime}, end:{dateTime}}). */\nconst busyFrom = (events) => events.filter((e) => e && e.start && (e.start.dateTime || e.start.date)).map((e) => [\n  Date.parse(e.start.dateTime || `${e.start.date}T00:00:00+05:30`),\n  Date.parse(e.end?.dateTime || `${e.end?.date || e.start.date}T23:59:59+05:30`),\n]);\n/** Free start times (minutes after IST midnight) on a date for an appointment of `dur` minutes. */\nfunction freeSlots(date, dur, busy, nowMs) {\n  const dow = new Date(`${date}T00:00:00Z`).getUTCDay();\n  const open = CLINIC.hours[dow];\n  if (!open) return [];\n  const out = [];\n  for (let t = open[0]; t + dur <= open[1]; t += CLINIC.slotMin) {\n    const s = istToMs(date, t), e = s + dur * 60000;\n    if (s < nowMs + CLINIC.minNoticeMin * 60000) continue;\n    if (t < CLINIC.lunch[1] && t + dur > CLINIC.lunch[0]) continue;\n    if (busy.some(([bs, be]) => s < be && e > bs)) continue;\n    out.push(t);\n  }\n  return out;\n}\n\n// Code node \"Call report\": Vapi end-of-call-report -> one row for the Calls sheet. Other events are ignored.\nreturn $input.all().flatMap((item) => {\n  const msg = (item.json.body ?? item.json).message ?? {};\n  if (msg.type !== 'end-of-call-report') return [];\n  const call = msg.call ?? {};\n  const started = msg.startedAt ?? call.startedAt, ended = msg.endedAt ?? call.endedAt;\n  const secs = started && ended ? Math.round((Date.parse(ended) - Date.parse(started)) / 1000) : '';\n  const transcript = String(msg.transcript ?? msg.artifact?.transcript ?? '');\n  return [{ json: {\n    date: started ? isoIST(Date.parse(started)) : isoIST(Date.now()),\n    call_id: call.id ?? '',\n    caller: call.customer?.number ?? '',\n    seconds: secs,\n    ended_reason: msg.endedReason ?? '',\n    summary: String(msg.summary ?? msg.analysis?.summary ?? '').slice(0, 1000),\n    booked: /book_appointment/.test(JSON.stringify(msg.messages ?? msg.artifact?.messages ?? [])) ? 'yes' : 'no',\n    transcript: transcript.slice(0, 30000),\n  } }];\n});\n"
+      }
+    },
+    {
+      "id": "f2e1ab20-1004-68a6-187b-23c9807c9971",
+      "name": "Log call",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "https://docs.google.com/spreadsheets/d/REPLACE_WITH_YOUR_SHEET_ID/edit",
+          "mode": "url"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Calls",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "date": "={{ $json.date }}",
+            "call_id": "={{ $json.call_id }}",
+            "caller": "={{ $json.caller }}",
+            "seconds": "={{ $json.seconds }}",
+            "ended_reason": "={{ $json.ended_reason }}",
+            "summary": "={{ $json.summary }}",
+            "booked": "={{ $json.booked }}",
+            "transcript": "={{ $json.transcript }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "date",
+              "displayName": "date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "call_id",
+              "displayName": "call_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "caller",
+              "displayName": "caller",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "seconds",
+              "displayName": "seconds",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ended_reason",
+              "displayName": "ended_reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "summary",
+              "displayName": "summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "booked",
+              "displayName": "booked",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "transcript",
+              "displayName": "transcript",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Vapi events": {
+      "main": [
+        [
+          {
+            "node": "Call report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call report": {
+      "main": [
+        [
+          {
+            "node": "Log call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

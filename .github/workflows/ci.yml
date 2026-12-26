@@ -1,0 +1,21 @@
+name: CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Code-node tests
+        run: node --test tests/*.test.mjs
+      - name: Workflows are built from src (no hand edits)
+        run: node scripts/build-workflows.mjs && git diff --exit-code workflows/
+      - name: Validate workflows against n8n's node definitions
+        run: npm i --no-save --ignore-scripts n8n-nodes-base n8n-workflow n8n-core && node scripts/validate.cjs

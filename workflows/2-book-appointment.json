@@ -1,0 +1,422 @@
+{
+  "name": "AI Receptionist · tool: book_appointment",
+  "nodes": [
+    {
+      "id": "92d04fb8-070e-e87e-9510-e28d6d4a90b5",
+      "name": "Vapi webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vapi/book-appointment",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "fe6fab43-9ca6-31b6-ece8-71a9333efa90"
+    },
+    {
+      "id": "1fd380ff-77f7-4885-3b00-6d040c226eb8",
+      "name": "Parse tool call",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared clinic settings + IST time helpers. Inlined at the top of every Code node by the builder,\n// so each node is self-contained in n8n and the same code is unit-tested here.\nconst CLINIC = {\n  name: 'Smile Care Dental Clinic, Kozhikode',\n  tzOffsetMin: 330, // India Standard Time, UTC+05:30, no daylight saving\n  // day of week (0 = Sunday) -> [open, close] in minutes after midnight; lunch break below\n  hours: { 1: [540, 1080], 2: [540, 1080], 3: [540, 1080], 4: [540, 1080], 5: [540, 1080], 6: [540, 780] },\n  lunch: [780, 840],\n  slotMin: 30,\n  minNoticeMin: 120,\n  maxDaysAhead: 30,\n  services: { checkup: 30, cleaning: 45, filling: 60, 'root canal': 90, extraction: 45, braces: 30, whitening: 60 },\n};\n\nconst istParts = (ms) => {\n  const d = new Date(ms + CLINIC.tzOffsetMin * 60000);\n  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), dow: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() };\n};\nconst istDate = (ms) => { const p = istParts(ms); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };\n/** 'YYYY-MM-DD' + minutes after IST midnight -> UTC epoch ms */\nconst istToMs = (date, min) => Date.parse(`${date}T00:00:00Z`) + (min - CLINIC.tzOffsetMin) * 60000;\nconst hhmm = (min) => { const h = Math.floor(min / 60), m = min % 60; const ap = h >= 12 ? 'PM' : 'AM'; return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${ap}`; };\nconst isoIST = (ms) => { const p = istParts(ms); return `${istDate(ms)}T${String(Math.floor(p.min / 60)).padStart(2, '0')}:${String(p.min % 60).padStart(2, '0')}:00+05:30`; };\nconst durationFor = (service) => CLINIC.services[String(service || '').toLowerCase().trim()] ?? 30;\nconst normPhone = (p) => { const d = String(p || '').replace(/\\D/g, ''); return d.length === 10 ? '91' + d : d; };\n/** Busy intervals [startMs, endMs] from Google Calendar items ({start:{dateTime}, end:{dateTime}}). */\nconst busyFrom = (events) => events.filter((e) => e && e.start && (e.start.dateTime || e.start.date)).map((e) => [\n  Date.parse(e.start.dateTime || `${e.start.date}T00:00:00+05:30`),\n  Date.parse(e.end?.dateTime || `${e.end?.date || e.start.date}T23:59:59+05:30`),\n]);\n/** Free start times (minutes after IST midnight) on a date for an appointment of `dur` minutes. */\nfunction freeSlots(date, dur, busy, nowMs) {\n  const dow = new Date(`${date}T00:00:00Z`).getUTCDay();\n  const open = CLINIC.hours[dow];\n  if (!open) return [];\n  const out = [];\n  for (let t = open[0]; t + dur <= open[1]; t += CLINIC.slotMin) {\n    const s = istToMs(date, t), e = s + dur * 60000;\n    if (s < nowMs + CLINIC.minNoticeMin * 60000) continue;\n    if (t < CLINIC.lunch[1] && t + dur > CLINIC.lunch[0]) continue;\n    if (busy.some(([bs, be]) => s < be && e > bs)) continue;\n    out.push(t);\n  }\n  return out;\n}\n\n// Code node \"Parse tool call\": Vapi server-tool webhook -> one item per tool call.\n// Vapi sends {message: {type: 'tool-calls', toolCallList: [{id, function: {name, arguments}}], call: {customer: {number}}}}.\nreturn $input.all().flatMap((item) => {\n  const body = item.json.body ?? item.json;\n  const msg = body.message ?? body;\n  const calls = msg.toolCallList ?? msg.toolCalls ?? [];\n  const caller = msg.call?.customer?.number ?? msg.customer?.number ?? '';\n  return calls.map((c) => {\n    let args = c.function?.arguments ?? c.arguments ?? {};\n    if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }\n    return { json: { toolCallId: c.id, name: c.function?.name ?? c.name, args, caller } };\n  });\n});\n"
+      }
+    },
+    {
+      "id": "0d8ac59f-c08b-2dff-b847-75cc72f8530e",
+      "name": "Events that day",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "id"
+        },
+        "returnAll": true,
+        "timeMin": "={{ $('Parse tool call').first().json.args.date + 'T00:00:00+05:30' }}",
+        "timeMax": "={{ $('Parse tool call').first().json.args.date + 'T23:59:59+05:30' }}",
+        "options": {
+          "recurringEventHandling": "expand",
+          "orderBy": "startTime"
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Calendar account"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "a2cba2ad-d508-a41e-b079-25feb6ed34f2",
+      "name": "Check slot",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared clinic settings + IST time helpers. Inlined at the top of every Code node by the builder,\n// so each node is self-contained in n8n and the same code is unit-tested here.\nconst CLINIC = {\n  name: 'Smile Care Dental Clinic, Kozhikode',\n  tzOffsetMin: 330, // India Standard Time, UTC+05:30, no daylight saving\n  // day of week (0 = Sunday) -> [open, close] in minutes after midnight; lunch break below\n  hours: { 1: [540, 1080], 2: [540, 1080], 3: [540, 1080], 4: [540, 1080], 5: [540, 1080], 6: [540, 780] },\n  lunch: [780, 840],\n  slotMin: 30,\n  minNoticeMin: 120,\n  maxDaysAhead: 30,\n  services: { checkup: 30, cleaning: 45, filling: 60, 'root canal': 90, extraction: 45, braces: 30, whitening: 60 },\n};\n\nconst istParts = (ms) => {\n  const d = new Date(ms + CLINIC.tzOffsetMin * 60000);\n  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), dow: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() };\n};\nconst istDate = (ms) => { const p = istParts(ms); return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`; };\n/** 'YYYY-MM-DD' + minutes after IST midnight -> UTC epoch ms */\nconst istToMs = (date, min) => Date.parse(`${date}T00:00:00Z`) + (min - CLINIC.tzOffsetMin) * 60000;\nconst hhmm = (min) => { const h = Math.floor(min / 60), m = min % 60; const ap = h >= 12 ? 'PM' : 'AM'; return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${ap}`; };\nconst isoIST = (ms) => { const p = istParts(ms); return `${istDate(ms)}T${String(Math.floor(p.min / 60)).padStart(2, '0')}:${String(p.min % 60).padStart(2, '0')}:00+05:30`; };\nconst durationFor = (service) => CLINIC.services[String(service || '').toLowerCase().trim()] ?? 30;\nconst normPhone = (p) => { const d = String(p || '').replace(/\\D/g, ''); return d.length === 10 ? '91' + d : d; };\n/** Busy intervals [startMs, endMs] from Google Calendar items ({start:{dateTime}, end:{dateTime}}). */\nconst busyFrom = (events) => events.filter((e) => e && e.start && (e.start.dateTime || e.start.date)).map((e) => [\n  Date.parse(e.start.dateTime || `${e.start.date}T00:00:00+05:30`),\n  Date.parse(e.end?.dateTime || `${e.end?.date || e.start.date}T23:59:59+05:30`),\n]);\n/** Free start times (minutes after IST midnight) on a date for an appointment of `dur` minutes. */\nfunction freeSlots(date, dur, busy, nowMs) {\n  const dow = new Date(`${date}T00:00:00Z`).getUTCDay();\n  const open = CLINIC.hours[dow];\n  if (!open) return [];\n  const out = [];\n  for (let t = open[0]; t + dur <= open[1]; t += CLINIC.slotMin) {\n    const s = istToMs(date, t), e = s + dur * 60000;\n    if (s < nowMs + CLINIC.minNoticeMin * 60000) continue;\n    if (t < CLINIC.lunch[1] && t + dur > CLINIC.lunch[0]) continue;\n    if (busy.some(([bs, be]) => s < be && e > bs)) continue;\n    out.push(t);\n  }\n  return out;\n}\n\n// Code node \"Check slot\": is the requested time valid and still free? Outputs ok + event fields or a reason.\nconst req = $('Parse tool call').first().json;\nconst a = req.args;\nconst date = String(a.date || '').slice(0, 10);\nconst [h, m] = String(a.time || '').split(':').map(Number);\nconst phone = normPhone(a.phone || req.caller);\nconst dur = durationFor(a.service);\nconst fail = (why) => [{ json: { ok: false, toolCallId: req.toolCallId, result: why } }];\nif (!a.name || String(a.name).trim().length < 2) return fail('Ask for the caller\\'s full name before booking.');\nif (phone.length < 10) return fail('Ask for a 10-digit mobile number before booking.');\nif (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date) || !Number.isFinite(h)) return fail('Need date as YYYY-MM-DD and time as HH:MM (24-hour).');\nconst t = h * 60 + (m || 0);\nconst busy = busyFrom($input.all().map((i) => i.json));\nconst free = freeSlots(date, dur, busy, Date.now());\nif (!free.includes(t)) {\n  const near = free.filter((x) => Math.abs(x - t) <= 180).slice(0, 3).map(hhmm);\n  return fail(`${hhmm(t)} on ${date} is not available.${near.length ? ` Nearest free times: ${near.join(', ')}.` : ' Offer another day.'}`);\n}\nconst start = istToMs(date, t);\nreturn [{ json: {\n  ok: true, toolCallId: req.toolCallId, name: String(a.name).trim(), phone, service: a.service || 'checkup', date, time: hhmm(t),\n  startISO: isoIST(start), endISO: isoIST(start + dur * 60000),\n  summary: `${a.service || 'Checkup'}: ${String(a.name).trim()}`,\n  description: `Phone: +${phone}\\nService: ${a.service || 'checkup'}\\nNotes: ${a.notes || '-'}\\nBooked by: AI receptionist`,\n} }];\n"
+      }
+    },
+    {
+      "id": "188c0f7c-cf0d-053c-8aa8-2e4368bfa7ac",
+      "name": "Slot free?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "42cd45ef-9ec7-1f4a-25e2-3b1e39b0c9ee",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "f9a2c83e-1fbe-2021-b620-13c84d06cc91",
+      "name": "Create event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "id"
+        },
+        "start": "={{ $('Check slot').first().json.startISO }}",
+        "end": "={{ $('Check slot').first().json.endISO }}",
+        "additionalFields": {
+          "summary": "={{ $('Check slot').first().json.summary }}",
+          "description": "={{ $('Check slot').first().json.description }}"
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Calendar account"
+        }
+      }
+    },
+    {
+      "id": "b450cd88-06bb-eb69-3e19-d268d9e75d66",
+      "name": "Log booking",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1320,
+        200
+      ],
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "https://docs.google.com/spreadsheets/d/REPLACE_WITH_YOUR_SHEET_ID/edit",
+          "mode": "url"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Bookings",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "booked_at": "={{ $now.toISO() }}",
+            "name": "={{ $('Check slot').first().json.name }}",
+            "phone": "={{ $('Check slot').first().json.phone }}",
+            "service": "={{ $('Check slot').first().json.service }}",
+            "date": "={{ $('Check slot').first().json.date }}",
+            "time": "={{ $('Check slot').first().json.time }}",
+            "event_id": "={{ $('Create event').first().json.id }}",
+            "status": "booked"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "booked_at",
+              "displayName": "booked_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "phone",
+              "displayName": "phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "service",
+              "displayName": "service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "date",
+              "displayName": "date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "time",
+              "displayName": "time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "event_id",
+              "displayName": "event_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "id": "1357fcd3-9340-f35d-abe0-6d9fe6692e4d",
+      "name": "SMS confirmation",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        200
+      ],
+      "parameters": {
+        "from": "+10000000000",
+        "to": "={{ '+' + $('Check slot').first().json.phone }}",
+        "message": "={{ 'Booked: ' + $('Check slot').first().json.service + ' at Smile Care Dental Clinic on ' + $('Check slot').first().json.date + ' at ' + $('Check slot').first().json.time + '. Call us to change it.' }}",
+        "options": {}
+      },
+      "credentials": {
+        "twilioApi": {
+          "id": "REPLACE_ME",
+          "name": "Twilio account"
+        }
+      },
+      "disabled": true,
+      "onError": "continueRegularOutput",
+      "notes": "Enable after adding a Twilio number."
+    },
+    {
+      "id": "f4bd5284-d341-4c03-ffa8-cdeae106e46b",
+      "name": "Reply booked",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ results: [{ toolCallId: $('Check slot').first().json.toolCallId, result: 'Booked ' + $('Check slot').first().json.service + ' for ' + $('Check slot').first().json.name + ' on ' + $('Check slot').first().json.date + ' at ' + $('Check slot').first().json.time + '. A confirmation message will follow.' }] }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "90788985-f1c8-643b-de00-4f875cd8bd61",
+      "name": "Reply not free",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        420
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ results: [{ toolCallId: $json.toolCallId, result: $json.result }] }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Vapi webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse tool call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse tool call": {
+      "main": [
+        [
+          {
+            "node": "Events that day",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Events that day": {
+      "main": [
+        [
+          {
+            "node": "Check slot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check slot": {
+      "main": [
+        [
+          {
+            "node": "Slot free?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slot free?": {
+      "main": [
+        [
+          {
+            "node": "Create event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply not free",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create event": {
+      "main": [
+        [
+          {
+            "node": "Log booking",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log booking": {
+      "main": [
+        [
+          {
+            "node": "SMS confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMS confirmation": {
+      "main": [
+        [
+          {
+            "node": "Reply booked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
